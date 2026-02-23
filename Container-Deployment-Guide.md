@@ -1,6 +1,6 @@
 # Timezone App — Container Deployment Guide
 
-Deploy the timezone app as a rootless Podman container on a VM, with automated registry-based updates.
+Deploy the timezone app as a container on a VM using **Podman** (rootless) or **Docker**, with automated registry-based updates.
 
 **Image**: `ghcr.io/olaoluthomas/timezone-app`
 **Platforms**: linux/amd64, linux/arm64
@@ -11,18 +11,30 @@ Deploy the timezone app as a rootless Podman container on a VM, with automated r
 
 ## 1. Prerequisites
 
-- **Podman** installed in rootless mode (`podman --version`)
-- **systemd user linger** enabled so user services survive logout:
-  ```bash
-  loginctl enable-linger $USER
-  ```
-- **Network access** to:
-  - `ghcr.io` (container registry)
-  - `api.ipapi.co` (geolocation API used at runtime)
+**Container runtime** — install one of:
+- **Podman** (rootless preferred): `podman --version`
+- **Docker Engine**: `docker --version`
+
+**For Podman** — enable systemd user linger so services survive logout:
+```bash
+loginctl enable-linger $USER
+```
+
+**For Docker** — ensure your user is in the `docker` group (or use rootless Docker):
+```bash
+sudo usermod -aG docker $USER
+# Log out and back in for the group change to take effect
+```
+
+**Network access** to:
+- `ghcr.io` (container registry)
+- `api.ipapi.co` (geolocation API used at runtime)
 
 ---
 
 ## 2. Pull and Run
+
+### Podman
 
 ```bash
 podman pull ghcr.io/olaoluthomas/timezone-app:latest
@@ -37,6 +49,23 @@ podman run -d \
   ghcr.io/olaoluthomas/timezone-app:latest
 ```
 
+### Docker
+
+```bash
+docker pull ghcr.io/olaoluthomas/timezone-app:latest
+
+docker run -d \
+  --name timezone-app \
+  -p 3000:3000 \
+  -e NODE_ENV=production \
+  -e LOG_LEVEL=info \
+  --stop-timeout 30 \
+  --restart unless-stopped \
+  ghcr.io/olaoluthomas/timezone-app:latest
+```
+
+> **Differences**: Podman uses `--label io.containers.autoupdate=registry` for native auto-updates (see Section 5). Docker uses `--restart unless-stopped` for automatic restart on crash/reboot (Podman handles this via systemd instead).
+
 **Flags explained:**
 
 | Flag | Purpose |
@@ -46,8 +75,7 @@ podman run -d \
 | `-p 3000:3000` | Map host port 3000 to container port 3000 |
 | `-e NODE_ENV=production` | Production mode (security headers, no debug) |
 | `-e LOG_LEVEL=info` | Logging verbosity (`debug`, `info`, `warn`, `error`) |
-| `--stop-timeout=30` | Wait 30s for graceful shutdown (matches app's SIGTERM handler) |
-| `--label io.containers.autoupdate=registry` | Enable Podman auto-update (see Section 5) |
+| `--stop-timeout 30` | Wait 30s for graceful shutdown (matches app's SIGTERM handler) |
 
 **Optional environment variables:**
 
@@ -62,10 +90,12 @@ podman run -d \
 
 ## 3. Verify
 
+Commands are the same for both runtimes — substitute `podman` or `docker`:
+
 ```bash
 # Check container is running and healthy
-podman ps
-podman healthcheck run timezone-app
+podman ps                              # or: docker ps
+podman healthcheck run timezone-app    # or: docker inspect --format='{{.State.Health.Status}}' timezone-app
 
 # Test endpoints
 curl -s http://localhost:3000/health | python3 -m json.tool
@@ -77,7 +107,9 @@ Expected: all return HTTP 200 with JSON responses. The `/health/ready` endpoint 
 
 ---
 
-## 4. Systemd Integration (Rootless)
+## 4. Service Management
+
+### Podman: Systemd Integration (Rootless)
 
 Running the container under systemd gives you auto-restart on crash, boot-time startup, and journal logging.
 
@@ -109,11 +141,32 @@ systemctl --user status container-timezone-app.service
 
 > **Note**: The `--new` flag in `podman generate systemd` means systemd will `podman run` a fresh container each time the service starts (rather than `podman start` an existing one). This is important for auto-updates to work — systemd pulls the latest image on each restart.
 
+### Docker: Restart Policy
+
+Docker handles auto-restart natively via the `--restart` flag (already included in the run command above):
+
+```bash
+# The container restarts automatically on crash or reboot
+docker run -d --restart unless-stopped ...
+
+# To check restart policy
+docker inspect --format='{{.HostConfig.RestartPolicy.Name}}' timezone-app
+
+# To update an existing container's restart policy
+docker update --restart unless-stopped timezone-app
+```
+
+For boot-time startup, ensure the Docker daemon is enabled:
+
+```bash
+sudo systemctl enable docker
+```
+
 ---
 
 ## 5. Automated Updates
 
-### Option A: Podman Auto-Update (Recommended)
+### Podman: Auto-Update (Recommended)
 
 Podman has a built-in auto-update mechanism. It checks the registry for a newer image digest matching the tag, and if found, restarts the container with the new image.
 
@@ -154,9 +207,41 @@ podman auto-update --dry-run    # Check what would be updated
 podman auto-update              # Actually update
 ```
 
-### Option B: Custom Script (Alternative)
+### Docker: Watchtower
 
-If you prefer more control, use a script triggered by a systemd timer or cron job:
+[Watchtower](https://containrrr.dev/watchtower/) monitors running containers and automatically pulls and redeploys when a new image is available.
+
+```bash
+docker run -d \
+  --name watchtower \
+  --restart unless-stopped \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  containrrr/watchtower \
+  --interval 21600 \
+  --cleanup \
+  timezone-app
+```
+
+| Flag | Purpose |
+|------|---------|
+| `-v /var/run/docker.sock` | Watchtower needs access to the Docker socket to manage containers |
+| `--interval 21600` | Check for updates every 6 hours (in seconds) |
+| `--cleanup` | Remove old images after updating |
+| `timezone-app` | Only watch this specific container (omit to watch all) |
+
+**Test it manually:**
+
+```bash
+docker run --rm \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  containrrr/watchtower \
+  --run-once \
+  timezone-app
+```
+
+### Either Runtime: Custom Script
+
+If you prefer more control, use a script triggered by a systemd timer or cron job. Replace `podman` with `docker` as needed:
 
 ```bash
 #!/usr/bin/env bash
@@ -164,21 +249,24 @@ If you prefer more control, use a script triggered by a systemd timer or cron jo
 
 set -euo pipefail
 
+RUNTIME="${1:-podman}"  # Pass "docker" or "podman" as first argument
 IMAGE="ghcr.io/olaoluthomas/timezone-app:latest"
 
 # Get current digest
-CURRENT=$(podman inspect --format='{{.Image}}' timezone-app 2>/dev/null || echo "none")
+CURRENT=$($RUNTIME inspect --format='{{.Image}}' timezone-app 2>/dev/null || echo "none")
 
 # Pull latest
-podman pull "$IMAGE"
+$RUNTIME pull "$IMAGE"
 
 # Get new digest
-NEW=$(podman inspect --format='{{.Id}}' "$IMAGE")
+NEW=$($RUNTIME inspect --format='{{.Id}}' "$IMAGE")
 
 if [ "$CURRENT" != "$NEW" ]; then
     echo "$(date): New image detected, restarting..."
-    systemctl --user restart container-timezone-app.service
-    echo "$(date): Updated to $NEW"
+    $RUNTIME stop timezone-app
+    $RUNTIME rm timezone-app
+    # Re-run with your production flags (or use systemctl restart for Podman)
+    echo "$(date): Updated to $NEW — recreate the container with your run command"
 else
     echo "$(date): Image unchanged"
 fi
@@ -188,26 +276,30 @@ fi
 chmod +x ~/bin/update-timezone-app.sh
 
 # Add to crontab (every 6 hours)
-(crontab -l 2>/dev/null; echo "0 */6 * * * $HOME/bin/update-timezone-app.sh >> $HOME/logs/timezone-update.log 2>&1") | crontab -
+(crontab -l 2>/dev/null; echo "0 */6 * * * $HOME/bin/update-timezone-app.sh podman >> $HOME/logs/timezone-update.log 2>&1") | crontab -
 ```
 
 ---
 
 ## 6. Monitoring and Logs
 
+Substitute `podman` or `docker` as appropriate:
+
 ```bash
 # Live logs
-podman logs -f timezone-app
+podman logs -f timezone-app          # or: docker logs -f timezone-app
 
-# Or via journald (if using systemd integration)
+# Via journald (Podman + systemd only)
 journalctl --user -u container-timezone-app.service -f
 
 # Health check status
 podman inspect --format='{{.State.Health.Status}}' timezone-app
+# or: docker inspect --format='{{.State.Health.Status}}' timezone-app
 # Returns: healthy | unhealthy | starting
 
 # Recent health check results
 podman inspect --format='{{json .State.Health}}' timezone-app | python3 -m json.tool
+# or: docker inspect --format='{{json .State.Health}}' timezone-app | python3 -m json.tool
 ```
 
 ---
@@ -216,16 +308,19 @@ podman inspect --format='{{json .State.Health}}' timezone-app | python3 -m json.
 
 If you need to update outside the automated cycle:
 
+### Podman (with systemd)
+
 ```bash
-# With systemd (preferred)
 podman pull ghcr.io/olaoluthomas/timezone-app:latest
 systemctl --user restart container-timezone-app.service
+```
 
-# Without systemd
-podman pull ghcr.io/olaoluthomas/timezone-app:latest
-podman stop timezone-app
-podman rm timezone-app
-# Re-run the podman run command from Section 2
+### Podman (without systemd) or Docker
+
+```bash
+podman pull ghcr.io/olaoluthomas/timezone-app:latest    # or: docker pull ...
+podman stop timezone-app && podman rm timezone-app        # or: docker stop ... && docker rm ...
+# Re-run the run command from Section 2
 ```
 
 ---
@@ -234,17 +329,31 @@ podman rm timezone-app
 
 Pin to a specific version tag instead of `latest`:
 
+### Podman (with systemd)
+
 ```bash
-# Stop current
 systemctl --user stop container-timezone-app.service
 
 # Edit the systemd unit to use a specific tag
-# Change the image from :latest to :1.4.1 (or whichever version)
 sed -i 's|timezone-app:latest|timezone-app:1.4.1|' \
   ~/.config/systemd/user/container-timezone-app.service
 
 systemctl --user daemon-reload
 systemctl --user start container-timezone-app.service
+```
+
+### Docker
+
+```bash
+docker stop timezone-app && docker rm timezone-app
+docker run -d \
+  --name timezone-app \
+  -p 3000:3000 \
+  -e NODE_ENV=production \
+  -e LOG_LEVEL=info \
+  --stop-timeout 30 \
+  --restart unless-stopped \
+  ghcr.io/olaoluthomas/timezone-app:1.4.1
 ```
 
 Available tags follow semver: `1.4.1` (exact), `1.4` (latest patch), `1` (latest minor+patch), `sha-<commit>` (exact commit).
@@ -254,25 +363,25 @@ Available tags follow semver: `1.4.1` (exact), `1.4` (latest patch), `1` (latest
 ## 9. Production Hardening
 
 > The sections below are marked **Production Extra** — they go beyond basic deployment and address concerns for a mature, public-facing service. Each is independent; adopt them incrementally as needed.
+>
+> All commands in this section work with both `podman` and `docker` unless noted otherwise.
 
 ### 9a. TLS with Caddy Reverse Proxy — *Production Extra*
 
-Caddy provides automatic HTTPS with Let's Encrypt. Run it as a rootless container alongside the timezone app using a shared Podman network.
+Caddy provides automatic HTTPS with Let's Encrypt. Run it alongside the timezone app using a shared container network.
 
 ```bash
 # Create a shared network
-podman network create timezone-net
+podman network create timezone-net    # or: docker network create timezone-net
 
-# Re-create the timezone app on this network (update the systemd unit accordingly)
+# Re-create the timezone app on this network (no -p flag — Caddy handles external traffic)
 podman run -d \
   --name timezone-app \
   --network timezone-net \
   -e NODE_ENV=production \
   -e LOG_LEVEL=info \
   --stop-timeout=30 \
-  --label io.containers.autoupdate=registry \
   ghcr.io/olaoluthomas/timezone-app:latest
-# Note: no -p flag — Caddy handles external traffic
 ```
 
 Create a Caddyfile:
@@ -331,13 +440,24 @@ sudo ufw enable
 
 ### 9c. Log Rotation — *Production Extra*
 
-Podman container logs can grow unbounded. Limit them:
+Container logs can grow unbounded. Limit them:
 
 ```bash
-# Option 1: Set log limits on the container (add to podman run)
+# Option 1: Set log limits on the container (add to your run command)
 --log-opt max-size=10m --log-opt max-file=3
 
-# Option 2: If using systemd/journald, configure journal limits
+# Option 2: Docker daemon-level default (Docker only)
+# Add to /etc/docker/daemon.json:
+{
+  "log-driver": "json-file",
+  "log-opts": {
+    "max-size": "10m",
+    "max-file": "3"
+  }
+}
+# Then restart: sudo systemctl restart docker
+
+# Option 3: If using systemd/journald (Podman), configure journal limits
 sudo mkdir -p /etc/systemd/journald.conf.d
 sudo cat > /etc/systemd/journald.conf.d/size.conf << 'EOF'
 [Journal]
@@ -351,24 +471,24 @@ sudo systemctl restart systemd-journald
 Prevent the container from consuming the entire VM:
 
 ```bash
-# Add to your podman run command:
+# Add to your run command (works with both podman and docker):
 --memory=256m --cpus=0.5
 ```
 
-The timezone app is lightweight — 256MB RAM and half a CPU core is generous. Adjust based on observed usage (`podman stats timezone-app`).
+The timezone app is lightweight — 256MB RAM and half a CPU core is generous. Adjust based on observed usage (`podman stats timezone-app` or `docker stats timezone-app`).
 
 ### 9e. Backup and Disaster Recovery — *Production Extra*
 
 The timezone app is **fully stateless** — there is no data to back up. Recovery is:
 
-1. Re-pull the image: `podman pull ghcr.io/olaoluthomas/timezone-app:latest`
-2. Re-apply the systemd unit file
+1. Re-pull the image: `podman pull ghcr.io/olaoluthomas/timezone-app:latest` (or `docker pull`)
+2. Re-apply the systemd unit file (Podman) or re-run with `--restart unless-stopped` (Docker)
 3. Re-apply the Caddyfile (if using TLS)
 
 **Keep these files in version control or a config management tool:**
-- `~/.config/systemd/user/container-timezone-app.service`
+- `~/.config/systemd/user/container-timezone-app.service` (Podman)
 - `~/caddy/Caddyfile`
-- `~/bin/update-timezone-app.sh` (if using Option B for updates)
+- `~/bin/update-timezone-app.sh` (if using custom update script)
 
 ### 9f. Monitoring and Alerting — *Production Extra*
 
@@ -397,14 +517,14 @@ chmod +x ~/bin/check-timezone-health.sh
 
 ### 9g. Security Hardening — *Production Extra*
 
-Add these flags to your `podman run` command for defense in depth:
+Add these flags to your run command for defense in depth (works with both `podman` and `docker`):
 
 ```bash
 --read-only \
 --cap-drop=ALL \
 --security-opt=no-new-privileges \
 --tmpfs /tmp:rw,noexec,nosuid,size=64m \
-  --tmpfs /app/logs:rw,noexec,nosuid,size=128m
+--tmpfs /app/logs:rw,noexec,nosuid,size=128m
 ```
 
 | Flag | Purpose |
@@ -413,14 +533,15 @@ Add these flags to your `podman run` command for defense in depth:
 | `--cap-drop=ALL` | Drop all Linux capabilities (app doesn't need any) |
 | `--security-opt=no-new-privileges` | Prevent privilege escalation via setuid/setgid |
 | `--tmpfs /tmp` | Writable tmpfs for any temp file needs (Node.js may need `/tmp`) |
+| `--tmpfs /app/logs` | Writable tmpfs for Winston log files |
 
-Combined with rootless Podman, this provides strong isolation with no root access at any level.
+Combined with rootless Podman (or rootless Docker), this provides strong isolation with no root access at any level.
 
 ---
 
-## Complete Production Run Command
+## Complete Production Run Commands
 
-Combining all sections, the full production `podman run` command is:
+### Podman
 
 ```bash
 podman run -d \
@@ -442,19 +563,43 @@ podman run -d \
   ghcr.io/olaoluthomas/timezone-app:latest
 ```
 
-Then generate the systemd unit from this container and enable auto-updates as described in Sections 4 and 5.
+Then generate the systemd unit and enable auto-updates as described in Sections 4 and 5.
+
+### Docker
+
+```bash
+docker run -d \
+  --name timezone-app \
+  --network timezone-net \
+  -e NODE_ENV=production \
+  -e LOG_LEVEL=info \
+  --stop-timeout 30 \
+  --restart unless-stopped \
+  --memory=256m \
+  --cpus=0.5 \
+  --read-only \
+  --cap-drop=ALL \
+  --security-opt=no-new-privileges \
+  --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+  --tmpfs /app/logs:rw,noexec,nosuid,size=128m \
+  --log-opt max-size=10m \
+  --log-opt max-file=3 \
+  ghcr.io/olaoluthomas/timezone-app:latest
+```
+
+Then set up Watchtower for automated updates as described in Section 5.
 
 ---
 
 ## Appendix A: Compose Deployment
 
-The repository includes a `docker-compose.yml` that works with both `docker compose` and `podman-compose`. This is an alternative to the manual `podman run` commands above — the compose file encodes all the same production hardening (read-only filesystem, dropped capabilities, resource limits, tmpfs mounts) declaratively.
+The repository includes a `docker-compose.yml` that works with `docker compose`, `podman-compose`, and `podman compose`. This is an alternative to the manual run commands above — the compose file encodes all the same production hardening (read-only filesystem, dropped capabilities, resource limits, tmpfs mounts) declaratively.
 
 ### Prerequisites
 
 Install one of:
-- **podman-compose**: `pip install podman-compose` (or via your package manager)
 - **docker compose** (V2): included with Docker Desktop or `docker-compose-plugin`
+- **podman-compose**: `pip install podman-compose` (or via your package manager)
 
 ### Clone and Deploy
 
@@ -466,14 +611,14 @@ cd timezone-app
 **Pull the pre-built image from GHCR** (no local build needed):
 
 ```bash
-podman-compose pull timezone-app
-podman-compose up -d timezone-app
+docker compose pull timezone-app          # or: podman-compose pull timezone-app
+docker compose up -d timezone-app         # or: podman-compose up -d timezone-app
 ```
 
 **Or build locally** from the Dockerfile:
 
 ```bash
-podman-compose up -d --build timezone-app
+docker compose up -d --build timezone-app   # or: podman-compose up -d --build timezone-app
 ```
 
 > When both `image` and `build` are present in the compose file, `pull` fetches from GHCR while `--build` builds locally and tags the result.
@@ -481,7 +626,7 @@ podman-compose up -d --build timezone-app
 ### Verify
 
 ```bash
-podman-compose ps
+docker compose ps                                                  # or: podman-compose ps
 curl -s http://localhost:3000/health | python3 -m json.tool
 curl -s http://localhost:3000/health/ready | python3 -m json.tool
 curl -s http://localhost:3000/api/timezone | python3 -m json.tool
@@ -522,40 +667,44 @@ The `docker-compose.yml` defines two services:
 Start the dev service:
 
 ```bash
-podman-compose --profile dev up timezone-app-dev
+docker compose --profile dev up timezone-app-dev     # or: podman-compose --profile dev up timezone-app-dev
 ```
 
 ### Updating
 
 ```bash
-podman-compose pull timezone-app
-podman-compose up -d timezone-app
+docker compose pull timezone-app          # or: podman-compose pull timezone-app
+docker compose up -d timezone-app         # or: podman-compose up -d timezone-app
 ```
 
-This pulls the latest image from GHCR and recreates the container. The compose file doesn't support Podman's `auto-update` label mechanism (auto-update requires systemd unit management — see Section 5). For automated updates with compose, use the custom cron script from Section 5 Option B, replacing the `systemctl restart` with:
+This pulls the latest image from GHCR and recreates the container. For automated updates with compose, set up a cron job:
 
 ```bash
-podman-compose pull timezone-app && podman-compose up -d timezone-app
+# Docker
+(crontab -l 2>/dev/null; echo "0 */6 * * * cd /path/to/timezone-app && docker compose pull timezone-app && docker compose up -d timezone-app >> ~/logs/timezone-update.log 2>&1") | crontab -
+
+# Podman
+(crontab -l 2>/dev/null; echo "0 */6 * * * cd /path/to/timezone-app && podman-compose pull timezone-app && podman-compose up -d timezone-app >> ~/logs/timezone-update.log 2>&1") | crontab -
 ```
 
 ### Stopping and Removing
 
 ```bash
 # Stop the service
-podman-compose down
+docker compose down                # or: podman-compose down
 
 # Stop and remove volumes/networks
-podman-compose down -v
+docker compose down -v             # or: podman-compose down -v
 ```
 
-### Compose vs Manual `podman run`
+### Compose vs Manual Run Commands
 
-| Concern | Compose | Manual `podman run` + systemd |
-|---------|---------|-------------------------------|
-| Configuration | Declarative YAML, version-controlled | Flags baked into systemd unit file |
-| Auto-updates | Cron script (pull + up) | Native `podman auto-update` via systemd timer |
-| Boot startup | Requires systemd wrapper or `restart: unless-stopped` | Native `systemctl --user enable` |
-| Multi-service (e.g., Caddy) | Single `podman-compose up` starts everything | Separate systemd units per container |
-| Dev workflow | `--profile dev` for hot-reload service | N/A |
+| Concern | Compose | Podman `run` + systemd | Docker `run` + restart policy |
+|---------|---------|------------------------|-------------------------------|
+| Configuration | Declarative YAML, version-controlled | Flags baked into systemd unit file | Flags on the run command |
+| Auto-updates | Cron script (pull + up) | Native `podman auto-update` timer | Watchtower container |
+| Boot startup | `restart: unless-stopped` | `systemctl --user enable` | `--restart unless-stopped` + daemon enabled |
+| Multi-service (e.g., Caddy) | Single `compose up` starts everything | Separate systemd units per container | Separate `docker run` per container |
+| Dev workflow | `--profile dev` for hot-reload | N/A | N/A |
 
-**Recommendation**: Use compose for local development and simple VM deployments. Use manual `podman run` + systemd for production VMs where you want native auto-updates and full systemd lifecycle management.
+**Recommendation**: Use compose for local development and simple VM deployments. Use manual run + systemd (Podman) or run + Watchtower (Docker) for production VMs where you want native auto-updates and full lifecycle management.
